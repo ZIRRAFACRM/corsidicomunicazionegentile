@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://corsidicomunicazionegentile.it/sitemap.xml
