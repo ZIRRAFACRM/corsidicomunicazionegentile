@@ -3,11 +3,30 @@ create extension if not exists pg_net with schema extensions;
 
 alter table public.brochure_requests add column if not exists email_sent_at timestamptz;
 
+-- Chiave dell'app Microsoft: creata dalla funzione «invia-mail» e cifrata nel Vault.
+-- Solo il ruolo di servizio la può leggere o salvare e la prima salvata non si sovrascrive.
+create or replace function public.invia_mail_key()
+returns jsonb language sql stable security definer set search_path = '' as $$
+  select decrypted_secret::jsonb from vault.decrypted_secrets where name = 'invia_mail_key';
+$$;
+create or replace function public.invia_mail_save_key(_key jsonb, _caller text)
+returns void language plpgsql security definer set search_path = '' as $$
+begin
+  perform vault.create_secret(_key::text, 'invia_mail_key', 'Chiave app ZIRRAFA invio mail dal sito');
+  perform vault.create_secret(_caller, 'invia_mail_caller', 'Chiave pubblica con cui il database chiama la funzione');
+end $$;
+revoke all on function public.invia_mail_key() from public, anon, authenticated;
+revoke all on function public.invia_mail_save_key(jsonb, text) from public, anon, authenticated;
+grant execute on function public.invia_mail_key() to service_role;
+grant execute on function public.invia_mail_save_key(jsonb, text) to service_role;
+
+-- === PARTE 2: da qui in poi solo dopo la mail di prova riuscita ===
 create or replace function public.queue_mail(_type text, _id uuid)
 returns void language sql security definer set search_path = '' as $$
   select net.http_post(
     url := 'https://kjannsuagspzndrgnoym.supabase.co/functions/v1/invia-mail',
-    headers := '{"Content-Type":"application/json"}'::jsonb,
+    headers := jsonb_build_object('Content-Type', 'application/json', 'Authorization',
+      'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'invia_mail_caller')),
     body := jsonb_build_object('type', _type, 'id', _id),
     timeout_milliseconds := 15000
   );

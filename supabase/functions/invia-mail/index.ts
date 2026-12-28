@@ -2,7 +2,12 @@
 // Riceve solo { type, id } dal trigger del database, legge la riga con la chiave
 // di servizio e invia da info@zirrafa.com con Microsoft Graph.
 // Ogni riga riceve al massimo una mail.
+//
+// Nessuna chiave da incollare: la prima chiamata { type: "setup" } crea la coppia di
+// chiavi, chiude quella privata nel Vault del database e restituisce solo il
+// certificato pubblico, da caricare nell'app Microsoft.
 import { createClient } from "npm:@supabase/supabase-js@2";
+import * as x509 from "npm:@peculiar/x509@1";
 
 const FROM = Deno.env.get("MAIL_FROM") ?? "info@zirrafa.com";
 const BROCHURE_URL =
@@ -81,20 +86,69 @@ function manifestoMail(r: { first_name: string; thanks_token: string; signed_at:
   };
 }
 
+const b64url = (d: ArrayBuffer | Uint8Array | string) =>
+  btoa(String.fromCharCode(...(typeof d === "string" ? new TextEncoder().encode(d) : new Uint8Array(d))))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const RSA = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+
+// Restituisce solo dati pubblici. Se la chiave esiste già non la cambia.
+async function setup() {
+  const old = await db.rpc("invia_mail_key");
+  if (old.error) throw new Error("vault");
+  if (old.data) return old.data.cert as string;
+  const keys = await crypto.subtle.generateKey(
+    { ...RSA, publicExponent: new Uint8Array([1, 0, 1]), modulusLength: 2048 }, true, ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const cert = await x509.X509CertificateGenerator.createSelfSigned({
+    serialNumber: "01",
+    name: "CN=ZIRRAFA invio mail dal sito",
+    notBefore: new Date(Date.now() - 3_600_000),
+    notAfter: new Date(Date.now() + 2 * 365 * 86_400_000),
+    signingAlgorithm: RSA,
+    keys,
+  }, crypto);
+  const saved = await db.rpc("invia_mail_save_key", {
+    _key: {
+      jwk: await crypto.subtle.exportKey("jwk", keys.privateKey),
+      cert: cert.toString("pem"),
+      x5t: b64url(await crypto.subtle.digest("SHA-256", cert.rawData)),
+    },
+    _caller: Deno.env.get("SUPABASE_ANON_KEY"),
+  });
+  if (saved.error) throw new Error("vault");
+  return cert.toString("pem");
+}
+
+async function assertion(aud: string) {
+  const { data: k, error } = await db.rpc("invia_mail_key");
+  if (error || !k) throw new Error("chiave assente");
+  const key = await crypto.subtle.importKey("jwk", k.jwk, RSA, false, ["sign"]);
+  const now = Math.floor(Date.now() / 1000);
+  const id = Deno.env.get("MS_CLIENT_ID");
+  const head = b64url(JSON.stringify({ alg: "RS256", typ: "JWT", "x5t#S256": k.x5t }));
+  const claims = b64url(JSON.stringify({
+    aud, iss: id, sub: id, jti: crypto.randomUUID(), nbf: now - 60, exp: now + 300,
+  }));
+  const sig = await crypto.subtle.sign(RSA, key, new TextEncoder().encode(`${head}.${claims}`));
+  return `${head}.${claims}.${b64url(sig)}`;
+}
+
 async function send(to: string, mail: { subject: string; html: string }) {
+  const url = `https://login.microsoftonline.com/${Deno.env.get("MS_TENANT_ID")}/oauth2/v2.0/token`;
   const tok = await fetch(
-    `https://login.microsoftonline.com/${Deno.env.get("MS_TENANT_ID")}/oauth2/v2.0/token`,
+    url,
     {
       method: "POST",
       body: new URLSearchParams({
         client_id: Deno.env.get("MS_CLIENT_ID")!,
-        client_secret: Deno.env.get("MS_CLIENT_SECRET")!,
+        client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        client_assertion: await assertion(url),
         scope: "https://graph.microsoft.com/.default",
         grant_type: "client_credentials",
       }),
     },
   );
-  if (!tok.ok) throw new Error(`token ${tok.status}`);
+  if (!tok.ok) throw new Error(`token ${tok.status} ${(await tok.json().catch(() => null))?.error_codes ?? ""}`);
   const { access_token } = await tok.json();
   const res = await fetch(
     `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(FROM)}/sendMail`,
@@ -127,6 +181,14 @@ const reply = (status: number, result: string) => Response.json({ result }, { st
 Deno.serve(async (req) => {
   if (req.method !== "POST") return reply(405, "method");
   const body = await req.json().catch(() => null);
+  if (body?.type === "setup") {
+    try {
+      return reply(200, await setup());
+    } catch (e) {
+      console.error("setup", (e as Error).message);
+      return reply(500, "setup");
+    }
+  }
   const kind = Object.hasOwn(KINDS, body?.type) ? KINDS[body.type as keyof typeof KINDS] : null;
   if (!kind || !/^[0-9a-f-]{36}$/i.test(body?.id ?? "")) return reply(400, "input");
 
