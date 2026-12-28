@@ -80,7 +80,7 @@ begin
     union all
     (select 'manifesto', id from public.manifesto_signatures
       where thanks_email_sent_at is null and signed_at > greatest(_start, now() - interval '24 hours')
-        and signed_at < now() - interval '2 minutes' order by signed_at limit 20)
+        and signed_at < now() - interval '2 minutes' order by signed_at limit 50)
   loop
     perform public.queue_mail(_r.t, _r.id);
   end loop;

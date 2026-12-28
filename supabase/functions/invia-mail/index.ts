@@ -16,7 +16,6 @@ const MANIFESTO_URL = "https://www.zirrafa.com/manifesto";
 const CALL_URL = "https://calendly.com/zirrafa";
 const LINKEDIN_ORG = "101671354";
 const MAX_PER_ADDRESS_PER_DAY = 3;
-const MAX_PER_HOUR = 60;
 
 const db = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -172,8 +171,8 @@ async function send(to: string, mail: { subject: string; html: string }) {
 }
 
 const KINDS = {
-  brochure: { table: "brochure_requests", sent: "email_sent_at", created: "created_at", build: brochureMail },
-  manifesto: { table: "manifesto_signatures", sent: "thanks_email_sent_at", created: "signed_at", build: manifestoMail },
+  brochure: { table: "brochure_requests", sent: "email_sent_at", created: "created_at", build: brochureMail, maxPerHour: 60 },
+  manifesto: { table: "manifesto_signatures", sent: "thanks_email_sent_at", created: "signed_at", build: manifestoMail, maxPerHour: 300 },
 } as const;
 
 const reply = (status: number, result: string) => Response.json({ result }, { status });
@@ -216,7 +215,7 @@ Deno.serve(async (req) => {
     return reply(500, "db");
   }
   if (perAddress.count! > MAX_PER_ADDRESS_PER_DAY) return reply(200, "limit-address");
-  if (perHour.count! > MAX_PER_HOUR) {
+  if (perHour.count! > kind.maxPerHour) {
     await release(); // riprova il controllo automatico
     return reply(429, "limit-hour");
   }
