@@ -65,6 +65,22 @@ drop trigger if exists manifesto_send_mail on public.manifesto_signatures;
 create trigger manifesto_send_mail after insert on public.manifesto_signatures
   for each row execute function public.queue_mail_on_insert('manifesto');
 
+-- Avviso interno a Claudia per i messaggi del modulo zirrafa.com/scrivici.
+alter table public.contact_requests add column if not exists notice_sent_at timestamptz;
+create or replace function public.clear_contact_notice_sent()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  new.notice_sent_at := null;
+  return new;
+end $$;
+drop trigger if exists contact_clear_sent on public.contact_requests;
+create trigger contact_clear_sent before insert on public.contact_requests
+  for each row execute function public.clear_contact_notice_sent();
+drop trigger if exists contact_send_notice on public.contact_requests;
+create trigger contact_send_notice after insert on public.contact_requests
+  for each row when (new.subject = 'Scrivici - mail del 4 gennaio')
+  execute function public.queue_mail_on_insert('contatto');
+
 -- Ogni 10 minuti riprova le mail non partite, solo per righe nate dopo l'attivazione
 -- e nelle ultime 24 ore: chi ha firmato o chiesto la brochure prima non riceve nulla.
 create or replace function public.retry_mail()
@@ -81,6 +97,11 @@ begin
     (select 'manifesto', id from public.manifesto_signatures
       where thanks_email_sent_at is null and signed_at > greatest(_start, now() - interval '24 hours')
         and signed_at < now() - interval '2 minutes' order by signed_at limit 50)
+    union all
+    (select 'contatto', id from public.contact_requests
+      where subject = 'Scrivici - mail del 4 gennaio' and notice_sent_at is null
+        and created_at > greatest(_start, now() - interval '24 hours')
+        and created_at < now() - interval '2 minutes' order by created_at limit 20)
   loop
     perform public.queue_mail(_r.t, _r.id);
   end loop;

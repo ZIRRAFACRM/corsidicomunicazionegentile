@@ -85,6 +85,23 @@ function manifestoMail(r: { first_name: string; thanks_token: string; signed_at:
   };
 }
 
+// Avviso interno a Claudia per i messaggi del modulo zirrafa.com/scrivici.
+// deno-lint-ignore no-explicit-any
+function contattoMail(r: any) {
+  const line = (label: string, v: unknown) => v ? p(`<strong>${label}:</strong> ${esc(v)}`) : "";
+  return {
+    subject: "Nuovo messaggio da zirrafa.com/scrivici",
+    html: wrap(
+      p("Buongiorno Claudia,") +
+      p("è arrivato un messaggio dal modulo zirrafa.com/scrivici. Se rispondi a questa mail, la risposta arriva a chi ha scritto.") +
+      line("Nome", `${r.first_name ?? ""} ${r.last_name ?? ""}`.trim()) +
+      line("Mail", r.email) + line("Telefono", r.phone) + line("Azienda", r.company) + line("Ruolo", r.job_title) +
+      p(`<strong>Messaggio:</strong><br>${esc(r.message).replace(/\r?\n/g, "<br>")}`),
+    ),
+    replyTo: r.email as string,
+  };
+}
+
 const b64url = (d: ArrayBuffer | Uint8Array | string) =>
   btoa(String.fromCharCode(...(typeof d === "string" ? new TextEncoder().encode(d) : new Uint8Array(d))))
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -132,7 +149,7 @@ async function assertion(aud: string) {
   return `${head}.${claims}.${b64url(sig)}`;
 }
 
-async function send(to: string, mail: { subject: string; html: string }) {
+async function send(to: string, mail: { subject: string; html: string; replyTo?: string }) {
   const url = `https://login.microsoftonline.com/${Deno.env.get("MS_TENANT_ID")}/oauth2/v2.0/token`;
   const tok = await fetch(
     url,
@@ -159,6 +176,7 @@ async function send(to: string, mail: { subject: string; html: string }) {
           subject: mail.subject,
           body: { contentType: "HTML", content: mail.html },
           toRecipients: [{ emailAddress: { address: to } }],
+          ...(mail.replyTo ? { replyTo: [{ emailAddress: { address: mail.replyTo } }] } : {}),
         },
         saveToSentItems: true,
       }),
@@ -170,10 +188,21 @@ async function send(to: string, mail: { subject: string; html: string }) {
   }
 }
 
-const KINDS = {
+type Kind = {
+  table: string; sent: string; created: string; maxPerHour: number;
+  // deno-lint-ignore no-explicit-any
+  build: (r: any) => { subject: string; html: string; replyTo?: string };
+  to?: string; // destinatario fisso: avviso interno, senza limite per indirizzo
+  only?: [string, string]; // solo le righe con questo valore
+};
+const KINDS: Record<string, Kind> = {
   brochure: { table: "brochure_requests", sent: "email_sent_at", created: "created_at", build: brochureMail, maxPerHour: 60 },
   manifesto: { table: "manifesto_signatures", sent: "thanks_email_sent_at", created: "signed_at", build: manifestoMail, maxPerHour: 300 },
-} as const;
+  contatto: {
+    table: "contact_requests", sent: "notice_sent_at", created: "created_at", build: contattoMail, maxPerHour: 60,
+    to: "claudia@zirrafa.com", only: ["subject", "Scrivici - mail del 4 gennaio"],
+  },
+};
 
 const reply = (status: number, result: string) => Response.json({ result }, { status });
 
@@ -188,17 +217,18 @@ Deno.serve(async (req) => {
       return reply(500, "setup");
     }
   }
-  const kind = Object.hasOwn(KINDS, body?.type) ? KINDS[body.type as keyof typeof KINDS] : null;
+  const kind = Object.hasOwn(KINDS, body?.type) ? KINDS[body.type] : null;
   if (!kind || !/^[0-9a-f-]{36}$/i.test(body?.id ?? "")) return reply(400, "input");
 
   const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
   const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
 
   // Prenota la riga: due chiamate insieme non producono due mail.
-  const { data: row, error } = await db.from(kind.table)
+  let q = db.from(kind.table)
     .update({ [kind.sent]: new Date().toISOString() })
-    .eq("id", body.id).is(kind.sent, null).gte(kind.created, dayAgo)
-    .select("*").maybeSingle();
+    .eq("id", body.id).is(kind.sent, null).gte(kind.created, dayAgo);
+  if (kind.only) q = q.eq(...kind.only);
+  const { data: row, error } = await q.select("*").maybeSingle();
   if (error) return reply(500, "db");
   if (!row) return reply(200, "skip");
 
@@ -214,15 +244,14 @@ Deno.serve(async (req) => {
     await release();
     return reply(500, "db");
   }
-  if (perAddress.count! > MAX_PER_ADDRESS_PER_DAY) return reply(200, "limit-address");
+  if (!kind.to && perAddress.count! > MAX_PER_ADDRESS_PER_DAY) return reply(200, "limit-address");
   if (perHour.count! > kind.maxPerHour) {
     await release(); // riprova il controllo automatico
     return reply(429, "limit-hour");
   }
 
   try {
-    // deno-lint-ignore no-explicit-any
-    await send(row.email, kind.build(row as any));
+    await send(kind.to ?? row.email, kind.build(row));
     return reply(200, "sent");
   } catch (e) {
     await release();
