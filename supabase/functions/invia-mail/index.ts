@@ -52,16 +52,19 @@ function brochureMail(r: { name: string }) {
   };
 }
 
-function manifestoMail(r: { first_name: string; thanks_token: string; signed_at: string }) {
+function manifestoMail(r: { first_name: string; thanks_token: string; signed_at: string; signature_number: number }) {
   const page = `${MANIFESTO_URL}/grazie/${encodeURIComponent(r.thanks_token)}`;
-  const d = new Date(r.signed_at);
+  // Anno e mese italiani della firma, come sul badge: «Firma n. 123/2026».
+  const [year, month] = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Rome", year: "numeric", month: "2-digit" })
+    .format(new Date(r.signed_at)).split("-").map(Number);
   const linkedin = "https://www.linkedin.com/profile/add?" + new URLSearchParams({
     startTask: "CERTIFICATION_NAME",
     name: "Manifesto della gentilezza",
     organizationId: LINKEDIN_ORG,
-    issueYear: String(d.getUTCFullYear()),
-    issueMonth: String(d.getUTCMonth() + 1),
+    issueYear: String(year),
+    issueMonth: String(month),
     certUrl: MANIFESTO_URL,
+    certId: `${r.signature_number}/${year}`,
   });
   return {
     subject: "Grazie per aver firmato il Manifesto della gentilezza",
